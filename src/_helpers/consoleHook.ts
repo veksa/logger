@@ -6,9 +6,19 @@ type ConsoleFn = (...args: unknown[]) => void;
 
 /** What one logger does with a captured console call. */
 export interface IConsoleSink {
+    /** Formats and stores the call; the only way a hook of 1.2.1, which shares this state, stores a call. */
     store: (method: CapturedMethod, text: unknown, causes: unknown[]) => void;
     /** The value as it should reach the console. */
     print: (value: unknown) => unknown;
+    /**
+     * Sinks with the same key format a call and print a value the same way, so the hook does it once for all
+     * of them: a call costs one serialization, not one per logger. Without a key the sink is never shared.
+     */
+    shareKey?: string;
+    /** The call as `store` would write it, without the timestamp; used with `shareKey`. */
+    format?: (method: CapturedMethod, text: unknown, causes: unknown[]) => string;
+    /** Stores a call already formatted by `format` of a sink with the same key. */
+    storeFormatted?: (formatted: string) => void;
 }
 
 interface IWeak<T> {
@@ -82,6 +92,44 @@ const uninstall = (state: IHookState) => {
     });
 };
 
+const storeAll = (sinks: IConsoleSink[], method: CapturedMethod, text: unknown, causes: unknown[]) => {
+    const formatted = new Map<string, string>();
+
+    sinks.forEach(sink => {
+        const {shareKey, format, storeFormatted} = sink;
+
+        // a sink of an older copy of the package has only `store`
+        if (shareKey === undefined || !format || !storeFormatted) {
+            sink.store(method, text, causes);
+            return;
+        }
+
+        let line = formatted.get(shareKey);
+        if (line === undefined) {
+            line = format(method, text, causes);
+            formatted.set(shareKey, line);
+        }
+
+        storeFormatted(line);
+    });
+};
+
+// one printer per key: loggers with the same redaction copy a printed object once, not once each
+const sharedPrinters = (sinks: IConsoleSink[]): ((value: unknown) => unknown)[] => {
+    const printers = new Map<string, (value: unknown) => unknown>();
+    const unshared: ((value: unknown) => unknown)[] = [];
+
+    sinks.forEach(sink => {
+        if (sink.shareKey === undefined) {
+            unshared.push(sink.print);
+        } else if (!printers.has(sink.shareKey)) {
+            printers.set(sink.shareKey, sink.print);
+        }
+    });
+
+    return [...printers.values(), ...unshared];
+};
+
 const install = (state: IHookState, method: CapturedMethod) => {
     const original = console[method] as ConsoleFn;
 
@@ -97,9 +145,10 @@ const install = (state: IHookState, method: CapturedMethod) => {
             return;
         }
 
-        sinks.forEach(sink => sink.store(method, text, causes));
+        storeAll(sinks, method, text, causes);
 
-        const print = (value: unknown) => sinks.reduce((printed, sink) => sink.print(printed), value);
+        const printers = sharedPrinters(sinks);
+        const print = (value: unknown) => printers.reduce((printed, printer) => printer(printed), value);
 
         original.call(console, print(text), ...causes.map(print));
     };

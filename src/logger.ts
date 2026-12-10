@@ -95,6 +95,24 @@ const formatCauses = (causes: unknown[], sanitize: Sanitize): string => {
 };
 
 /**
+ * Loggers whose keys are equal format a captured console call and print its values the same way, so the
+ * console hook does it once for all of them. The key is shared with other copies and versions of the package
+ * through the console hook: bump its version when the format of a captured call changes. A censor function
+ * cannot be compared by value, so a logger with one gets no key and is never shared.
+ */
+const consoleShareKey = (rules: IRedactOptions, redactConsole: boolean): string | undefined => {
+    const {keys = [], paths = [], censor} = rules;
+
+    if (typeof censor === 'function') {
+        return undefined;
+    }
+
+    const matchers = keys.map(key => typeof key === 'string' ? ['s', key] : ['r', key.source, key.flags]);
+
+    return `capture/v1:${JSON.stringify([matchers, paths, censor ?? null, redactConsole])}`;
+};
+
+/**
  * Creates a logger. The second argument is either the options or, as in earlier versions,
  * the `isRestricted` function alone.
  */
@@ -159,17 +177,23 @@ export const createLogger = <Message extends IMessage>(
     const levels: Record<CapturedMethod, string> = {log: 'LOG', warn: 'WARN', error: 'ERROR'};
 
     // every logger shares one console hook, so creating many loggers never stacks console wrappers
+    const formatCaptured = (method: CapturedMethod, text: unknown, causes: unknown[]) => {
+        return `${levels[method]}: ${formatValue(text, serialize)}${formatCauses(causes, serialize)}`;
+    };
+
+    const storeCaptured = (formatted: string) => {
+        const {timestamp, format} = getDate();
+
+        pushLog({timestamp, message: `[${format}] ${formatted}`});
+    };
+
     const sink: IConsoleSink | undefined = captureConsole
         ? {
-            store: (method, text, causes) => {
-                const {timestamp, format} = getDate();
-
-                pushLog({
-                    timestamp,
-                    message: `[${format}] ${levels[method]}: ${formatValue(text, serialize)}${formatCauses(causes, serialize)}`,
-                });
-            },
+            store: (method, text, causes) => storeCaptured(formatCaptured(method, text, causes)),
             print: value => forConsole(value),
+            shareKey: consoleShareKey(redactRules, redactConsole),
+            format: formatCaptured,
+            storeFormatted: storeCaptured,
         }
         : undefined;
 

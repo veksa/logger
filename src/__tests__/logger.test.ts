@@ -1,6 +1,7 @@
 import {setFlagsFromString} from 'v8';
 import {runInNewContext} from 'vm';
 import {createLogger as create, ILogger, IMessage} from '../logger';
+import {subscribeConsole, unsubscribeConsole} from '../_helpers/consoleHook';
 
 const created: ILogger<IMessage>[] = [];
 
@@ -374,6 +375,56 @@ describe('createLogger console hook', () => {
 
         expect(console.log).toBe(mocks.log);
         expect(mocks.log).toHaveBeenCalledWith('after');
+    });
+
+    // an object that counts how often its field is read, i.e. how often it is serialized or copied
+    const counted = () => {
+        const counter = {reads: 0};
+        const value = {
+            get secret() {
+                counter.reads++;
+                return 'hidden';
+            },
+        };
+        return {counter, value};
+    };
+
+    it('should format a captured call once for loggers with the same redaction', () => {
+        const loggers = Array.from({length: 100}, () => createLogger(true, {redact: {keys: ['secret']}}));
+        const {counter, value} = counted();
+
+        console.log('call', value);
+
+        // once for the stored line, once for the printed copy, however many loggers there are
+        expect(counter.reads).toBe(2);
+        loggers.forEach(logger => expect(messages(logger)).toEqual(['[t] LOG: call, cause: {"secret":"[REDACTED]"}']));
+        expect(mocks.log).toHaveBeenCalledWith('call', {secret: '[REDACTED]'});
+    });
+
+    it('should format a captured call separately for loggers with different redaction', () => {
+        const first = createLogger(true, {redact: {keys: ['user']}});
+        const second = createLogger(true, {redact: {keys: ['id'], console: false}});
+        const third = createLogger(true, {redact: {keys: ['user'], censor: () => '***'}});
+
+        console.log('call', {user: 'user@example.test', id: 7});
+
+        expect(messages(first)).toEqual(['[t] LOG: call, cause: {"user":"[REDACTED]","id":7}']);
+        expect(messages(second)).toEqual(['[t] LOG: call, cause: {"user":"user@example.test","id":"[REDACTED]"}']);
+        expect(messages(third)).toEqual(['[t] LOG: call, cause: {"user":"***","id":7}']);
+        expect(mocks.log).toHaveBeenCalledWith('call', {user: '***', id: 7});
+    });
+
+    it('should still store calls for a sink of an older copy that has only store', () => {
+        const logger = createLogger(true);
+        const store = jest.fn();
+        const old = {store, print: (value: unknown) => value};
+
+        subscribeConsole(old);
+        console.warn('both', 1);
+        unsubscribeConsole(old);
+
+        expect(store).toHaveBeenCalledWith('warn', 'both', [1]);
+        expect(messages(logger)).toEqual(['[t] WARN: both, cause: 1']);
     });
 
     it('should capture again after something else replaced the console', () => {
