@@ -91,7 +91,9 @@ Creates a new logger instance.
   - `maxMessageLength`: the longest stored message in characters, the rest cut with its length noted; 20000 by
     default, `Infinity` keeps messages whole; console output is never cut
   - `captureConsole`: also store what the app passes to `console.log`, `console.warn` and `console.error`;
-    `true` by default
+    `true` by default. All loggers share one hook on the console, however many are created (also across
+    copies of the package loaded side by side), and each console call is printed once. A logger that is
+    dropped without `dispose()` stops capturing once it is garbage collected
 
 The second argument may also be the `isRestricted` function alone, as in earlier versions:
 `createLogger(true, id => id === 'PING')`.
@@ -109,7 +111,7 @@ Returns an `ILogger<Message>` object with the following methods:
 - `request(item, meta?)`: Log request with optional metadata
 - `response(item, meta?)`: Log response with optional metadata
 - `event(item, meta?)`: Log event with optional metadata
-- `dispose()`: Stop capturing the console and put back the console methods the logger replaced
+- `dispose()`: Stop capturing the console; the last capturing logger to go puts the console methods back
 
 ## Redacting sensitive fields
 

@@ -1,4 +1,15 @@
-import {createLogger, IMessage} from '../logger';
+import {setFlagsFromString} from 'v8';
+import {runInNewContext} from 'vm';
+import {createLogger as create, ILogger, IMessage} from '../logger';
+
+const created: ILogger<IMessage>[] = [];
+
+// every logger a test makes is disposed after it, so the console hook is gone before the next test
+const createLogger = <Message extends IMessage>(...args: Parameters<typeof create<Message>>) => {
+    const logger = create<Message>(...args);
+    created.push(logger as unknown as ILogger<IMessage>);
+    return logger;
+};
 
 type ConsoleMethod = 'log' | 'info' | 'warn' | 'error';
 
@@ -16,6 +27,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    created.splice(0).forEach(logger => logger.dispose());
     methods.forEach(method => {
         console[method] = saved[method];
     });
@@ -291,6 +303,90 @@ describe('createLogger storage and console capture', () => {
         expect(first.getLogs()).toHaveLength(0);
         expect(second.getLogs()).toHaveLength(1);
         expect(mocks.log).toHaveBeenLastCalledWith('none');
+    });
+});
+
+describe('createLogger console hook', () => {
+    const collectGarbage = async () => {
+        setFlagsFromString('--expose-gc');
+        const gc = runInNewContext('gc') as () => void;
+        for (let i = 0; i < 5; i++) {
+            await new Promise(resolve => setImmediate(resolve));
+            gc();
+        }
+    };
+
+    it('should put one hook on the console however many loggers there are', () => {
+        const first = createLogger(true);
+        const hook = console.log;
+
+        const others = Array.from({length: 100}, () => createLogger(true));
+
+        expect(console.log).toBe(hook);
+        console.log('once');
+        expect(mocks.log).toHaveBeenCalledTimes(1);
+        expect(first.getLogs()).toHaveLength(1);
+        others.forEach(logger => expect(logger.getLogs()).toHaveLength(1));
+
+        [first, ...others].forEach(logger => logger.dispose());
+        expect(console.log).toBe(mocks.log);
+    });
+
+    it('should share the hook with another copy of the package', () => {
+        const first = createLogger(true);
+        const hook = console.log;
+
+        jest.isolateModules(() => {
+            const copy = jest.requireActual<typeof import('../logger')>('../logger');
+            const second = copy.createLogger(true);
+            created.push(second);
+
+            expect(console.log).toBe(hook);
+            console.log('shared');
+            expect(second.getLogs()).toHaveLength(1);
+        });
+
+        expect(first.getLogs()).toHaveLength(1);
+        expect(mocks.log).toHaveBeenCalledTimes(1);
+    });
+
+    it('should not store its own output as a captured console call', () => {
+        createLogger(true);
+        const logger = createLogger(true);
+
+        logger.request(login);
+        logger.warn('own');
+
+        expect(messages(logger)).toEqual([
+            '[t]: Req (LOGIN): {"id":"LOGIN","payload":{"user":"user@example.test"},"clientMsgId":"c-1"}',
+            '[t] own',
+        ]);
+    });
+
+    it('should stop capturing for a logger dropped without dispose, and give the console back', async () => {
+        (() => {
+            create(true);
+        })();
+        expect(console.log).not.toBe(mocks.log);
+
+        await collectGarbage();
+        console.log('after');
+
+        expect(console.log).toBe(mocks.log);
+        expect(mocks.log).toHaveBeenCalledWith('after');
+    });
+
+    it('should capture again after something else replaced the console', () => {
+        const first = createLogger(true);
+        const replaced = jest.fn();
+        console.log = replaced;
+
+        const second = createLogger(true);
+        console.log('again');
+
+        expect(replaced).toHaveBeenCalledWith('again');
+        expect(second.getLogs()).toHaveLength(1);
+        expect(first.getLogs()).toHaveLength(1);
     });
 });
 

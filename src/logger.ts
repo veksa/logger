@@ -1,5 +1,6 @@
 import {zeroPad} from './_helpers/zeroPad';
 import {createSanitizer, IRedactOptions, mergeRedact, stringify} from './_helpers/sanitizeObject';
+import {CapturedMethod, ConsoleMethod, IConsoleSink, rawConsole, subscribeConsole, unsubscribeConsole} from './_helpers/consoleHook';
 
 export interface ILogItem {
     timestamp: number;
@@ -53,7 +54,7 @@ export interface ILogger<Message extends IMessage> {
     request: (item: Message, meta?: IMessageMeta) => void;
     response: (item: Message, meta?: IMessageMeta) => void;
     event: (item: Message, meta?: IMessageMeta) => void;
-    /** Stops capturing the console and puts back the console methods this logger replaced. */
+    /** Stops capturing the console; the last capturing logger to go puts the console methods back. */
     dispose: () => void;
 }
 
@@ -122,11 +123,6 @@ export const createLogger = <Message extends IMessage>(
 
     let enabled = isEnabled;
 
-    const originalConsoleInfo = console.info;
-    const originalConsoleLog = console.log;
-    const originalConsoleError = console.error;
-    const originalConsoleWarn = console.warn;
-
     const logs: ILogItem[] = [];
 
     // logs are kept in the order they were written, so the expired and the extra ones are at the start
@@ -160,54 +156,30 @@ export const createLogger = <Message extends IMessage>(
         };
     };
 
-    let capturing = captureConsole;
+    const levels: Record<CapturedMethod, string> = {log: 'LOG', warn: 'WARN', error: 'ERROR'};
 
-    const capture = (level: string, original: (...args: unknown[]) => void) => {
-        return (text?: unknown, ...causes: unknown[]) => {
-            if (!capturing) {
-                original.call(console, text, ...causes);
-                return;
-            }
-
-            const {timestamp, format} = getDate();
-
-            pushLog({
-                timestamp,
-                message: `[${format}] ${level}: ${formatValue(text, serialize)}${formatCauses(causes, serialize)}`,
-            });
-
-            original.call(console, forConsole(text), ...causes.map(cause => forConsole(cause)));
-        };
-    };
-
-    const patches = captureConsole
+    // every logger shares one console hook, so creating many loggers never stacks console wrappers
+    const sink: IConsoleSink | undefined = captureConsole
         ? {
-            log: capture('LOG', originalConsoleLog),
-            error: capture('ERROR', originalConsoleError),
-            warn: capture('WARN', originalConsoleWarn),
+            store: (method, text, causes) => {
+                const {timestamp, format} = getDate();
+
+                pushLog({
+                    timestamp,
+                    message: `[${format}] ${levels[method]}: ${formatValue(text, serialize)}${formatCauses(causes, serialize)}`,
+                });
+            },
+            print: value => forConsole(value),
         }
         : undefined;
 
-    if (patches) {
-        console.log = patches.log;
-        console.error = patches.error;
-        console.warn = patches.warn;
+    if (sink) {
+        subscribeConsole(sink);
     }
 
     const dispose = () => {
-        capturing = false;
-
-        // a method patched again after us stays; our patch inside it now only passes calls through
-        if (patches) {
-            if (console.log === patches.log) {
-                console.log = originalConsoleLog;
-            }
-            if (console.error === patches.error) {
-                console.error = originalConsoleError;
-            }
-            if (console.warn === patches.warn) {
-                console.warn = originalConsoleWarn;
-            }
+        if (sink) {
+            unsubscribeConsole(sink);
         }
     };
 
@@ -225,7 +197,7 @@ export const createLogger = <Message extends IMessage>(
         return logs.slice();
     };
 
-    const write = (original: (...args: unknown[]) => void) => {
+    const write = (method: ConsoleMethod) => {
         return (text: string, ...args: unknown[]) => {
             const causes = args.filter(cause => cause !== undefined);
             const {timestamp, format} = getDate();
@@ -233,14 +205,14 @@ export const createLogger = <Message extends IMessage>(
             pushLog({timestamp, message: `[${format}] ${text}${formatCauses(causes, serialize)}`});
 
             if (enabled) {
-                original.call(console, text, ...causes.map(cause => forConsole(cause)));
+                rawConsole(method).call(console, text, ...causes.map(cause => forConsole(cause)));
             }
         };
     };
 
-    const info = write(originalConsoleInfo);
-    const error = write(originalConsoleError);
-    const warn = write(originalConsoleWarn);
+    const info = write('info');
+    const error = write('error');
+    const warn = write('warn');
 
     const server = (type: string, color: string) => {
         return (item: Message, meta: IMessageMeta = {}) => {
@@ -269,14 +241,14 @@ export const createLogger = <Message extends IMessage>(
                 const printed = forConsole(item, rules ? createSanitizer({redact: rules, preserve: true}) : preserve);
 
                 if (prefix) {
-                    originalConsoleLog.call(console,
+                    rawConsole('log').call(console,
                         `%c ${prefix} %c ${type} [${name}]`,
                         `background: ${prefixColor}`,
                         `background: ${color}; color: ${messageFontColor}`,
                         printed,
                     );
                 } else {
-                    originalConsoleLog.call(console,
+                    rawConsole('log').call(console,
                         `%c ${type} [${name}]`,
                         `background: ${color}; color: ${messageFontColor}`,
                         printed,
